@@ -1,0 +1,41 @@
+[package]
+name = "zimmerwaechter"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["android-native-activity", "glow", "default_fonts"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = { version = "0.9", features = ["media", "api-level-26"] }
+jni = "0.21"
+qrcode = { version = "0.14", default-features = false }
+ureq = "2"
+jpeg-encoder = "0.6"
+
+[profile.dev]
+opt-level = 3
+debug = false
+strip = true
+
+[package.metadata.android]
+package = "de.zimmerwaechter.app"
+resources = "res"
+build_targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.CAMERA"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[package.metadata.android.application]
+label = "Zimmerwächter"
+icon = "@mipmap/ic_launcher"
