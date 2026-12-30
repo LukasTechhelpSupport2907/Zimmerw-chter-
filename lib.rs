@@ -20,10 +20,23 @@ fn view_url(link: &str) -> String {
 /// Lädt immer nur das neueste Bild hoch. Bei langsamem Netz werden Bilder übersprungen, nichts staut sich.
 /// Zustand, den sich App und Upload teilen. Befehl: 0 = keiner, 1 = an, 2 = aus.
 #[derive(Default)]
-struct Remote { armed: AtomicBool, command: AtomicU32, events: AtomicU32 }
+struct Remote { armed: AtomicBool, command: AtomicU32, events: AtomicU32, status: Mutex<String> }
+
+/// Eine wiederverwendete Verbindung: schneller und stabiler bei schwachem Netz.
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().user_agent("Zimmerwaechter/2").timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(20)).build()
+}
+
+fn explain(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(404, _) => "404: noch kein Bild oder live.php nicht gefunden".into(),
+        ureq::Error::Status(code, res) => format!("Server {code}: {}", res.into_string().unwrap_or_default().chars().take(80).collect::<String>()),
+        ureq::Error::Transport(t) => format!("Netzwerk: {}", t.kind()),
+    }
+}
 
 #[derive(Default)]
-struct Feed { frame: Option<Vec<u8>>, armed: bool, age: u32, events: Option<u32>, online: bool }
+struct Feed { frame: Option<Vec<u8>>, armed: bool, age: u32, events: Option<u32>, online: bool, error: String }
 
 /// Holt dauerhaft Bild und Status. Endet erst, wenn die App den Feed verwirft (Abmelden).
 fn watch(url: String) -> Arc<Mutex<Feed>> {
@@ -31,10 +44,11 @@ fn watch(url: String) -> Arc<Mutex<Feed>> {
     let shared = feed.clone();
     std::thread::spawn(move || {
         use std::io::Read;
+        let http = agent();
         while Arc::strong_count(&shared) > 1 {
-            let res = ureq::get(&format!("{url}&img=1")).timeout(Duration::from_secs(15)).call();
+            let res = http.get(&url).call();
             let mut ok = false;
-            if let Ok(res) = res {
+            match res { Err(e) => shared.lock().unwrap().error = explain(e), Ok(res) => {
                 let num = |name: &str| res.header(name).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
                 let (armed, age, events) = (num("X-Armed") == 1, num("X-Age"), num("X-Events"));
                 let mut jpg = Vec::new();
@@ -43,7 +57,7 @@ fn watch(url: String) -> Arc<Mutex<Feed>> {
                     (f.frame, f.armed, f.age, f.events) = (Some(jpg), armed, age, Some(events));
                     ok = true;
                 }
-            }
+            } }
             shared.lock().unwrap().online = ok;
             std::thread::sleep(Duration::from_millis(1500));
         }
@@ -63,15 +77,20 @@ fn decode(jpg: &[u8]) -> Option<egui::ColorImage> {
 fn uploader(url: String, remote: Arc<Remote>) -> SyncSender<Vec<u8>> {
     let (tx, rx) = sync_channel::<Vec<u8>>(1);
     std::thread::spawn(move || {
+        let http = agent();
         for jpg in rx {
-            let full = format!("{url}&a={}", u8::from(remote.armed.load(Ordering::Relaxed)));
-            let full = format!("{full}&e={}", remote.events.load(Ordering::Relaxed));
-            if let Ok(res) = ureq::post(&full).set("Content-Type", "image/jpeg").timeout(Duration::from_secs(20)).send_bytes(&jpg) {
-                if let Ok(c @ 1..=2) = res.into_string().unwrap_or_default().trim().parse::<u32>() {
-                    remote.command.store(c, Ordering::Relaxed);
+            let full = format!("{url}&a={}&e={}", u8::from(remote.armed.load(Ordering::Relaxed)), remote.events.load(Ordering::Relaxed));
+            let status = match http.post(&full).set("Content-Type", "image/jpeg").send_bytes(&jpg) {
+                Ok(res) => {
+                    if let Ok(c @ 1..=2) = res.into_string().unwrap_or_default().trim().parse::<u32>() {
+                        remote.command.store(c, Ordering::Relaxed);
+                    }
+                    "Server verbunden".to_string()
                 }
-            }
-            std::thread::sleep(Duration::from_millis(1500));
+                Err(e) => explain(e),
+            };
+            *remote.status.lock().unwrap() = status;
+            std::thread::sleep(Duration::from_millis(1000));
         }
     });
     tx
@@ -334,9 +353,11 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| ui.vertical_centered(|ui| {
                 ui.add_space(48.0);
                 let (text, color) = if alarm { ("Jemand ist da!", Color32::from_rgb(210, 50, 60)) }
-                    else if !online || age >= 10 { ("Keine Verbindung, versuche erneut …", Color32::from_rgb(200, 140, 30)) }
+                    else if !online { ("Keine Verbindung, versuche erneut …", Color32::from_rgb(200, 140, 30)) }
+                    else if age >= 10 { ("Kamera-Handy sendet nicht", Color32::from_rgb(200, 140, 30)) }
                     else { ("● Live", Color32::from_rgb(30, 140, 90)) };
                 ui.label(RichText::new(text).size(24.0).color(color).strong());
+                if !online { ui.label(feed.lock().unwrap().error.clone()); }
                 if let Some(t) = &self.texture {
                     let w = ui.available_width().min(360.0);
                     ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(w, w * 4.0 / 3.0)));
@@ -374,136 +395,4 @@ impl App {
             let changed = now.iter().zip(&self.last).filter(|(a, b)| (**a - **b - shift).abs() > 22).count();
             self.level = changed as f32 / n as f32 * 100.0;
             // Ändert sich fast das ganze Bild, wurde das Handy bewegt.
-            self.hits = if self.level > 11.0 - self.sensitivity && self.level < 60.0 { self.hits.saturating_add(1) } else { 0 };
-        }
-        self.last = now;
-        {
-            let mut small: Vec<u8> = (0..480).step_by(2)
-                .flat_map(|y| (0..640).step_by(2).map(move |x| y * stride as usize + x))
-                .map(|i| data.get(i).copied().unwrap_or(0))
-                .collect();
-            if self.front { small.reverse(); }
-            let mut jpg = Vec::new();
-            if jpeg_encoder::Encoder::new(&mut jpg, 50).encode(&small, 320, 240, jpeg_encoder::ColorType::Luma).is_ok() {
-                let _ = self.upload.try_send(jpg);
-            }
-        }
-    }
-}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if self.viewer.is_some() {
-            self.viewer_ui(ctx);
-            ctx.request_repaint_after(Duration::from_millis(200));
-            return;
-        }
-        if self.camera.is_none() && self.permitted() {
-            self.camera = unsafe { start_camera(self.front && !self.scanning) };
-        }
-        if self.scanning {
-            self.scan_ui(ctx);
-            ctx.request_repaint_after(Duration::from_millis(100));
-            return;
-        }
-        match self.remote.command.swap(0, Ordering::Relaxed) {
-            1 if self.armed.is_none() => { self.armed = Some(Instant::now()); self.motion = None; }
-            2 => { self.armed = None; self.motion = None; }
-            _ => {}
-        }
-        self.remote.armed.store(self.armed.is_some(), Ordering::Relaxed);
-        self.detect();
-        let latest = self.latest.load(Ordering::Relaxed);
-        let newer = BUILD.and_then(|b| b.parse::<u32>().ok()).map_or(false, |b| latest > b);
-        // Nur wenn nicht überwacht wird, damit die Installation nichts unterbricht.
-        if newer && self.armed.is_none() && !self.installer_shown && self.polled.elapsed() > Duration::from_secs(2) {
-            self.polled = Instant::now();
-            self.download(latest);
-        }
-        let live = self.armed.map_or(false, |t| t.elapsed() > Duration::from_secs(10));
-        let present = |m: Option<Instant>| m.map_or(false, |t| t.elapsed() < Duration::from_secs(8));
-        if live && self.hits >= 2 {
-            if !present(self.motion) {
-                self.events += 1;
-                self.remote.events.fetch_add(1, Ordering::Relaxed);
-                if self.sound { self.beep(); }
-                notify(self.link.clone());
-            }
-            self.motion = Some(Instant::now());
-        }
-        let (title, color) = if self.camera.is_none() {
-            ("Kamera fehlt", Color32::from_rgb(90, 90, 100))
-        } else if self.armed.is_none() {
-            ("Bereit", Color32::from_rgb(70, 90, 200))
-        } else if !live {
-            ("Gleich aktiv …", Color32::from_rgb(200, 140, 30))
-        } else if present(self.motion) {
-            ("Jemand ist da!", Color32::from_rgb(210, 50, 60))
-        } else {
-            ("Alles ruhig", Color32::from_rgb(30, 140, 90))
-        };
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| ui.vertical_centered(|ui| {
-                ui.add_space(48.0);
-                ui.label(RichText::new("Zimmerwächter").size(26.0).strong());
-                ui.add_space(24.0);
-                egui::Frame::new().fill(color).corner_radius(28.0).inner_margin(40.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(title).size(34.0).color(Color32::WHITE).strong());
-                });
-                ui.add_space(24.0);
-                ui.label(format!("Bewegung: {:.0} %   ·   Meldungen: {}", self.level, self.events));
-                ui.add(egui::ProgressBar::new(self.level / 30.0));
-                ui.add_space(16.0);
-                ui.add(egui::Slider::new(&mut self.sensitivity, 1.0..=10.0).text("Empfindlichkeit"));
-                ui.checkbox(&mut self.sound, "Alarmton");
-                if ui.checkbox(&mut self.front, "Frontkamera (Display zum Raum)").changed() {
-                    self.camera = None;
-                    self.last.clear();
-                    self.hits = 0;
-                }
-                if newer {
-                    ui.label(format!("Update v{latest} verfügbar"));
-                    if self.installer_shown && ui.button("Jetzt installieren").clicked() { self.installer_shown = false; }
-                }
-                ui.add_space(24.0);
-                let text = if self.armed.is_some() { "Stoppen" } else { "Überwachung starten" };
-                if ui.add_sized([ui.available_width(), 60.0], egui::Button::new(RichText::new(text).size(20.0)).corner_radius(30.0)).clicked() {
-                    self.armed = if self.armed.is_some() { None } else { Some(Instant::now()) };
-                    self.motion = None;
-                }
-                ui.add_space(16.0);
-                if ui.button("Dieses Handy als Zuschauer koppeln (QR scannen)").clicked() {
-                    self.scanning = true;
-                    self.armed = None;
-                    self.camera = None;
-                }
-                ui.add_space(8.0);
-                ui.collapsing("Zweites Handy verbinden", |ui| {
-                    draw_qr(ui, &view_url(&self.link));
-                    ui.label("Mit dem zweiten Handy scannen");
-                    if ui.button("Testmeldung senden").clicked() { notify(self.link.clone()); }
-                });
-            }));
-        });
-        ctx.request_repaint_after(Duration::from_millis(100));
-    }
-}
-
-#[no_mangle]
-fn android_main(app: AndroidApp) {
-    app.set_window_flags(WindowManagerFlags::KEEP_SCREEN_ON, WindowManagerFlags::empty());
-    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.expect("JavaVM");
-    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
-    let link = pairing_link(app.internal_data_path());
-    let remote = Arc::new(Remote::default());
-    let upload = uploader(view_url(&link), remote.clone());
-    let dir = app.internal_data_path();
-    let viewer = dir.as_ref().and_then(|d| std::fs::read_to_string(d.join("gekoppelt")).ok()).map(|url| (url.clone(), watch(url)));
-    let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
-    let state = App {
-        vm, activity, tone: None, camera: None, front: true, last: Vec::new(), armed: None, motion: None,
-        hits: 0, level: 0.0, sensitivity: 6.0, sound: true, events: 0, asked: false, link, upload, remote, dir, viewer, texture: None, seen: None, scanning: false, latest: check_update(), job: None, installer_shown: false, polled: Instant::now(),
-    };
-    let _ = eframe::run_native("Zimmerwächter", options, Box::new(|_| Ok(Box::new(state))));
-}
+            self.hits = if self.level > 11.0 - self.sensitivity && self.level < 60.0 { self.hits.saturating_add(1) } el
