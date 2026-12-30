@@ -6,23 +6,32 @@ use ndk::media::image_reader::{AcquireResult, ImageFormat, ImageReader};
 use std::ffi::{c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // HIER deine eigene Adresse eintragen (nur https):
-const SERVER: &str = "https://DEINE-DOMAIN.de/wache/live.php";
+const SERVER: &str = "https://joystream-fm.de/wache/live.php";
 
 fn view_url(link: &str) -> String {
     format!("{SERVER}?k={}", link.rsplit('/').next().unwrap_or(""))
 }
 
 /// Lädt immer nur das neueste Bild hoch. Bei langsamem Netz werden Bilder übersprungen, nichts staut sich.
-fn uploader(url: String) -> SyncSender<Vec<u8>> {
+/// Zustand, den sich App und Upload teilen. Befehl: 0 = keiner, 1 = an, 2 = aus.
+#[derive(Default)]
+struct Remote { armed: AtomicBool, command: AtomicU32 }
+
+fn uploader(url: String, remote: Arc<Remote>) -> SyncSender<Vec<u8>> {
     let (tx, rx) = sync_channel::<Vec<u8>>(1);
     std::thread::spawn(move || {
         for jpg in rx {
-            let _ = ureq::post(&url).set("Content-Type", "image/jpeg").timeout(Duration::from_secs(20)).send_bytes(&jpg);
+            let full = format!("{url}&a={}", u8::from(remote.armed.load(Ordering::Relaxed)));
+            if let Ok(res) = ureq::post(&full).set("Content-Type", "image/jpeg").timeout(Duration::from_secs(20)).send_bytes(&jpg) {
+                if let Ok(c @ 1..=2) = res.into_string().unwrap_or_default().trim().parse::<u32>() {
+                    remote.command.store(c, Ordering::Relaxed);
+                }
+            }
             std::thread::sleep(Duration::from_millis(1500));
         }
     });
@@ -129,6 +138,7 @@ struct App {
     polled: Instant,
     link: String,
     upload: SyncSender<Vec<u8>>,
+    remote: Arc<Remote>,
 }
 
 /// Fester, zufälliger Kanal: bleibt nach Neustarts gleich, damit nur einmal gekoppelt werden muss.
@@ -250,7 +260,7 @@ impl App {
             self.hits = if self.level > 11.0 - self.sensitivity && self.level < 60.0 { self.hits.saturating_add(1) } else { 0 };
         }
         self.last = now;
-        if self.armed.is_some() {
+        {
             let mut small: Vec<u8> = (0..480).step_by(2)
                 .flat_map(|y| (0..640).step_by(2).map(move |x| y * stride as usize + x))
                 .map(|i| data.get(i).copied().unwrap_or(0))
@@ -269,6 +279,12 @@ impl eframe::App for App {
         if self.camera.is_none() && self.permitted() {
             self.camera = unsafe { start_camera(self.front) };
         }
+        match self.remote.command.swap(0, Ordering::Relaxed) {
+            1 if self.armed.is_none() => { self.armed = Some(Instant::now()); self.motion = None; }
+            2 => { self.armed = None; self.motion = None; }
+            _ => {}
+        }
+        self.remote.armed.store(self.armed.is_some(), Ordering::Relaxed);
         self.detect();
         let latest = self.latest.load(Ordering::Relaxed);
         let newer = BUILD.and_then(|b| b.parse::<u32>().ok()).map_or(false, |b| latest > b);
@@ -332,7 +348,6 @@ impl eframe::App for App {
                 ui.collapsing("Zweites Handy verbinden", |ui| {
                     draw_qr(ui, &view_url(&self.link));
                     ui.label("Mit dem zweiten Handy scannen");
-                    ui.label(view_url(&self.link));
                     if ui.button("Testmeldung senden").clicked() { notify(self.link.clone()); }
                 });
             }));
@@ -347,11 +362,12 @@ fn android_main(app: AndroidApp) {
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.expect("JavaVM");
     let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
     let link = pairing_link(app.internal_data_path());
-    let upload = uploader(view_url(&link));
+    let remote = Arc::new(Remote::default());
+    let upload = uploader(view_url(&link), remote.clone());
     let options = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
     let state = App {
         vm, activity, tone: None, camera: None, front: true, last: Vec::new(), armed: None, motion: None,
-        hits: 0, level: 0.0, sensitivity: 6.0, sound: true, events: 0, asked: false, link, upload, latest: check_update(), job: None, installer_shown: false, polled: Instant::now(),
+        hits: 0, level: 0.0, sensitivity: 6.0, sound: true, events: 0, asked: false, link, upload, remote, latest: check_update(), job: None, installer_shown: false, polled: Instant::now(),
     };
     let _ = eframe::run_native("Zimmerwächter", options, Box::new(|_| Ok(Box::new(state))));
 }
